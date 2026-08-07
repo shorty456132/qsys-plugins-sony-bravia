@@ -1,1 +1,3 @@
--- No dynamic property changes required
+-- All connection settings are runtime controls on the Setup page, so no properties
+-- need to be shown or hidden based on the selected Control Method. The method itself
+-- is acted on directly in pins.lua, controls.lua, and layout.lua.

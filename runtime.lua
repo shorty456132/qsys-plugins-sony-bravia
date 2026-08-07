@@ -1,308 +1,267 @@
---[[ Sony Bravia TV - Runtime
+--[[ Description
+  Sony BRAVIA Professional Display control.
 
-  The "Connection Method" property picks one of two transports. Both expose the
-  same Driver interface (Open/Close/Power/Volume/Mute/SelectInput/Ircc/Poll) so the
-  control event handlers below never care which one is in use.
+  One control surface, three interchangeable transports selected by the
+  "Control Method" property:
 
-  TCP/IP - Simple IP Control, ASCII, default port 20060
-           *S<type><FUNC><16-char param>\n   type: C=command E=enquiry A=answer N=notify
+    RS-232              binary packet protocol, 9600 8-N-1 on a wired serial pin
+    TCP/IP (Simple IP)  fixed 24-byte ASCII messages on TCP 20060
+    HTTP (REST API)     JSON-RPC over HTTP POST to /sony/<service>
 
-  RS-232 - Serial Control, binary, 9600 8N1, no flow control
-           Control : 0x8C 0x00 <func> <len>  <data...> <checksum>
-           Enquiry : 0x83 0x00 <func> 0xFF 0xFF        <checksum>
-           Answer  : 0x70 <answer> [<size> <data...>]  <checksum>
-           <len> and <size> count the payload plus the checksum byte.
-           <checksum> is the low byte of the sum of every preceding byte.
-           Setup:    https://pro-bravia.sony.net/remote-display-control/serial-control/
-           Commands: https://pro-bravia.sony.net/remote-display-control/serial-control/command/
+  Each transport implements the same Xport interface (Start, Stop, Power, Input,
+  Volume, VolumeStep, Mute, PictureMute, Poll, Raw) so the event handlers and
+  feedback logic below are transport-agnostic.
+
+  Answer correlation: neither the serial protocol nor Simple IP echoes enough
+  information to identify which request an answer belongs to -- a serial ACK is
+  bare (0x70 0x00 0x70), and a Simple IP answer to a *control* POWR is
+  "0000000000000000", which is byte-identical to an enquiry answer meaning
+  "power off". Both transports are therefore driven through a FIFO of pending
+  requests, and a value is only applied to feedback when the FIFO says the
+  matching request was an enquiry.
 ]]
 
---------------------
--- Components ------
---------------------
--- None required
--- End Components --
+rapidjson = require("rapidjson")
 
 --------------------
 -- Variables -------
 --------------------
-ConnectionMethod = Properties["Connection Method"].Value
-DebugPrint = Properties["Debug Print"].Value
-IsSerial = (ConnectionMethod == "RS-232")
 
-StatusState = {
-  OK = 0,
-  Compromised = 1,
-  Fault = 2,
-  NotPresent = 3,
-  Missing = 4,
-  Initializing = 5
-}
+ControlMethod = Properties["Control Method"].Value
+HdmiCount     = Properties["HDMI Input Count"].Value
 
-PollTimer = Timer.New()
-HeartbeatTimer = Timer.New()
-PollInterval = 5
-HeartbeatTimeout = 15
+IsSerial   = (ControlMethod == "RS-232")
+IsSimpleIP = (ControlMethod == "TCP/IP (Simple IP)")
+IsRest     = (ControlMethod == "HTTP (REST API)")
 
--- Set by SetControl() before it writes a control, and cleared by that control's
--- own handler. Stops device feedback from being echoed straight back as a command.
-FeedbackGuard = {}
+-- Known device state. nil means "not yet learned". These double as echo
+-- suppression: an EventHandler that finds the control already matches the known
+-- state is a feedback write, not a user press, and sends nothing.
+PowerState       = nil
+VolumeState      = nil
+MuteState        = nil
+PictureMuteState = nil
+CurrentInputCtl  = nil
 
--- Input Kind -> wire value, per transport.
--- RS-232 input types (function 0x02): Video/SCART 0x02, Component 0x03, HDMI 0x04, PC 0x05
-SerialInputType = { HDMI = 0x04, Composite = 0x02, Component = 0x03, PC = 0x05 }
--- Simple IP input types (INPT): HDMI 1, SCART 2, Composite 3, Component 4, Mirroring 5, PC 6
-SsipInputType = { HDMI = 1, Composite = 3, Component = 4, PC = 6 }
+DebugLevels   = { ["None"] = 0, ["Tx/Rx"] = 1, ["All"] = 2 }
+DebugChoices  = { "None", "Tx/Rx", "All" }
+BaudChoices   = { "9600", "19200", "38400", "115200" }
 
-SerialInputKind, SsipInputKind = {}, {}
-for kind, value in pairs(SerialInputType) do SerialInputKind[value] = kind end
-for kind, value in pairs(SsipInputType) do SsipInputKind[value] = kind end
+StatusOK, StatusCompromised, StatusFault, StatusNotPresent, StatusMissing, StatusInitializing = 0, 1, 2, 3, 4, 5
 
--- RS-232 function codes
-SerialFunc = {
-  Power = 0x00,
-  Input = 0x02,
-  Volume = 0x05,
-  Mute = 0x06,
-  Ir = 0x67
-}
+RxLogLines    = {}
+MaxRxLogLines = 14
 
--- SIRCS category/data pairs for the RS-232 IR emulation command (0x67)
-SerialIrKeys = {
-  Power       = { 0x01, 0x15 },
-  Input       = { 0x01, 0x25 },
-  Display     = { 0x01, 0x3A },
-  Home        = { 0x01, 0x60 },
-  Up          = { 0x01, 0x74 },
-  Down        = { 0x01, 0x75 },
-  Left        = { 0x01, 0x34 },
-  Right       = { 0x01, 0x33 },
-  Select      = { 0x01, 0x65 },
-  Return      = { 0x97, 0x23 },
-  Options     = { 0x97, 0x36 },
-  VolumeUp    = { 0x01, 0x12 },
-  VolumeDown  = { 0x01, 0x13 },
-  Mute        = { 0x01, 0x14 },
-  ChannelUp   = { 0x01, 0x10 },
-  ChannelDown = { 0x01, 0x11 }
-}
+DefaultPort = IsSimpleIP and "20060" or "80"
 
--- Simple IP IRCC numbers. Sony does not publish these alongside the RS-232 table
--- and they vary by model — adjust if a button does not respond.
-SsipIrKeys = {
-  Up = 57,
-  Down = 58,
-  Left = 59,
-  Right = 60,
-  Select = 65,
-  Home = 36,
-  Return = 40,
-  ChannelUp = 33,
-  ChannelDown = 34
-}
-
-SerialAnswerText = {
-  [0x01] = "upper limit exceeded",
-  [0x02] = "below lower limit",
-  [0x03] = "command cancelled",
-  [0x04] = "parse or checksum error"
-}
-
--- RS-232 is strictly request/response: one frame in flight at a time.
-RxBuffer = ""
-TxQueue = {}
-TxQueueLimit = 40
-Pending = nil
-ReplyTimer = Timer.New()
-ReplyTimeout = 1.0
-
-if IsSerial then
-  SerialPort = SerialPorts[1]
-else
-  TCP = TcpSocket.New()
-  TCP.ReadTimeout = 0
-  TCP.WriteTimeout = 0
-  TCP.ReconnectTimeout = 5
+-- Input map. One entry per select button; each carries the encoding for all
+-- three transports so feedback from any of them can find the same entry.
+InputDefs = {}
+for i = 1, HdmiCount do
+  table.insert(InputDefs, {
+    Ctl = "InputHDMI" .. i,
+    Label = "HDMI " .. i,
+    SerialType = 0x04, SerialPort = i,
+    SipType = 1, SipPort = i,
+    RestUri = "extInput:hdmi?port=" .. i
+  })
 end
+table.insert(InputDefs, {
+  Ctl = "InputComposite", Label = "Composite",
+  SerialType = 0x02, SerialPort = 1,
+  SipType = 3, SipPort = 1,
+  RestUri = "extInput:composite?port=1"
+})
+table.insert(InputDefs, {
+  Ctl = "InputComponent", Label = "Component",
+  SerialType = 0x03, SerialPort = 1,
+  SipType = 4, SipPort = 1,
+  RestUri = "extInput:component?port=1"
+})
+
+Xport = nil  -- assigned in Initialize()
+
 -- End Variables ---
 
 --------------------
 -- Functions -------
 --------------------
-function Debug(...)
-  if DebugPrint then print(string.format(...)) end
+
+------------ Logging ------------
+
+function DebugLevel()
+  local ctl = Controls["DebugPrint"]
+  return DebugLevels[ctl and ctl.String or ""] or 1
 end
 
-function BytesToHex(str)
-  return (str:gsub(".", function(c) return string.format("%02X ", string.byte(c)) end))
+function LogTx(msg)
+  if DebugLevel() >= 1 then print("TX: " .. msg) end
 end
 
-function ReportStatus(state, msg)
-  Controls["Status"].Value = StatusState[state]
+function LogRx(msg)
+  if DebugLevel() >= 1 then print("RX: " .. msg) end
+  AppendRxLog(msg)
+end
+
+function LogInfo(msg)
+  if DebugLevel() >= 2 then print(msg) end
+end
+
+-- Errors always print, regardless of debug level.
+function LogErr(msg)
+  print("ERROR: " .. msg)
+end
+
+function AppendRxLog(msg)
+  table.insert(RxLogLines, msg)
+  while #RxLogLines > MaxRxLogLines do
+    table.remove(RxLogLines, 1)
+  end
+  Controls["RxLog"].String = table.concat(RxLogLines, "\n")
+end
+
+function SetStatus(code, msg)
+  Controls["Status"].Value = code
   Controls["Status"].String = msg
 end
 
--- Write a control without the write looping back out as a device command.
-function SetControl(name, key, value)
-  local ctl = Controls[name]
-  if ctl[key] ~= value then
-    FeedbackGuard[name] = true
-    ctl[key] = value
+------------ Byte helpers ------------
+
+function BytesToHex(str)
+  local out = {}
+  for i = 1, #str do
+    table.insert(out, string.format("%02X", str:byte(i)))
   end
+  return table.concat(out, " ")
 end
 
--- Wraps a handler so writes made by SetControl() are swallowed once.
-function Guarded(name, fn)
-  return function(ctl)
-    if FeedbackGuard[name] then
-      FeedbackGuard[name] = nil
-      return
-    end
-    fn(ctl)
+function HexStringToBytes(str)
+  local bytes = {}
+  for hex in str:gmatch("%x%x") do
+    table.insert(bytes, tonumber(hex, 16))
   end
+  return bytes
 end
 
-function InputByLabel(label)
-  for _, item in ipairs(InputList) do
-    if item.Label == label then return item end
+------------ Feedback setters ------------
+-- Each sets the known-state variable *before* writing the control, so the
+-- control's EventHandler sees a match and suppresses the outbound echo.
+
+function SetPowerFeedback(on)
+  PowerState = on
+  Controls["PowerStatus"].Boolean = on
+  Controls["PowerToggle"].Boolean = on
+  Controls["PowerStatusText"].String = on and "On" or "Standby"
+end
+
+function SetVolumeFeedback(vol)
+  if vol == nil then return end
+  VolumeState = math.floor(vol)
+  Controls["Volume"].Value = VolumeState
+end
+
+function SetMuteFeedback(muted)
+  MuteState = muted
+  Controls["AudioMute"].Boolean = muted
+end
+
+function SetPictureMuteFeedback(muted)
+  if not Controls["PictureMute"] then return end
+  PictureMuteState = muted
+  Controls["PictureMute"].Boolean = muted
+end
+
+function SetInputFeedback(def)
+  CurrentInputCtl = def and def.Ctl or nil
+  for _, d in ipairs(InputDefs) do
+    Controls[d.Ctl].Boolean = (def ~= nil and d.Ctl == def.Ctl)
+  end
+  Controls["CurrentInput"].String = def and def.Label or "Unknown"
+end
+
+-- Resolve a device-reported input back to an InputDefs entry.
+function FindInput(key, a, b)
+  for _, d in ipairs(InputDefs) do
+    if key == "Serial" and d.SerialType == a and d.SerialPort == b then return d end
+    if key == "Sip" and d.SipType == a and d.SipPort == b then return d end
+    if key == "Rest" and d.RestUri == a then return d end
   end
   return nil
 end
 
-function ApplyInput(kind, number)
-  for _, item in ipairs(InputList) do
-    if item.Kind == kind and item.Number == number then
-      SetControl("Input", "String", item.Label)
-      return
-    end
-  end
-  Debug("RX: input %s %s is not in the plugin's input list", tostring(kind), tostring(number))
+function ClearFeedback()
+  PowerState, VolumeState, MuteState, PictureMuteState = nil, nil, nil, nil
+  SetInputFeedback(nil)
+  Controls["PowerStatusText"].String = "Unknown"
 end
 
--- Called on every valid device response: proves the link is alive.
-function Beat()
-  if Controls["Status"].Value ~= StatusState.OK then
-    ReportStatus("OK", IsSerial and "Connected (RS-232)" or "Connected")
-  end
+------------ Heartbeat ------------
+
+HeartbeatTimer = Timer.New()
+
+HeartbeatTimer.EventHandler = function()
+  LogErr("Lost communication with display -- no valid response within the heartbeat window")
+  SetStatus(StatusFault, "No response from display")
+  ClearFeedback()
+  if Controls["Connect"].Boolean then Initialize() end
+end
+
+function HeartbeatWindow()
+  return math.max(15, PollSeconds() * 3)
+end
+
+function ResetHeartbeat()
   HeartbeatTimer:Stop()
-  HeartbeatTimer:Start(HeartbeatTimeout)
-end
-
------ Simple IP (TCP) transport -----
-
-function SsipSend(msg)
-  if not TCP.IsConnected then
-    print("TX dropped, not connected: " .. msg)
-    return
-  end
-  Debug("TX: %s", msg)
-  TCP:Write(msg .. "\n")
-end
-
-function SsipCommand(func, param)
-  SsipSend("*SC" .. func .. param)
-end
-
-function SsipEnquiry(func)
-  SsipSend("*SE" .. func .. string.rep("#", 16))
-end
-
-function SsipParse(line)
-  Debug("RX: %s", line)
-  -- *S + type(1) + func(4) + param(16) = 23 characters
-  if #line < 23 then return end
-
-  local func = line:sub(4, 7)
-  local param = line:sub(8, 23)
-  Beat()
-
-  -- All-F means "not supported", all-N means the request errored.
-  if param:match("^F+$") then
-    Debug("RX: %s is not supported by this display", func)
-    return
-  elseif param:match("^N+$") then
-    Debug("RX: %s returned an error", func)
-    return
-  end
-
-  if func == "POWR" then
-    SetControl("Power", "Boolean", tonumber(param) == 1)
-  elseif func == "VOLU" then
-    SetControl("Volume", "Value", tonumber(param) or 0)
-  elseif func == "AMUT" then
-    SetControl("Mute", "Boolean", tonumber(param) == 1)
-  elseif func == "INPT" then
-    local kind = SsipInputKind[tonumber(param:sub(1, 8))]
-    ApplyInput(kind, tonumber(param:sub(9, 16)))
+  if Controls["Connect"].Boolean and Controls["PollEnable"].Boolean then
+    HeartbeatTimer:Start(HeartbeatWindow())
   end
 end
 
-TcpDriver = {}
+function PollSeconds()
+  local v = math.floor(Controls["PollInterval"].Value)
+  if v < 1 then v = 5 end
+  return v
+end
 
-TcpDriver.Open = function()
-  local ip = Controls["IPAddress"].String
-  local port = tonumber(Controls["Port"].String) or 20060
+--------------------------------------------------------------------
+-- Transport: RS-232
+--------------------------------------------------------------------
 
-  if ip == "" then
-    print("No IP address configured")
-    ReportStatus("Missing", "No IP Address")
-    SetControl("Connect", "Boolean", false)
-    return
+SerialBuffer  = ""
+SerialPending = {}
+
+-- Answers are matched to requests positionally, so a single dropped answer would
+-- desynchronize the queue for good. Anything still outstanding after this many
+-- seconds is discarded and the queue resynchronizes on the next poll.
+PendingTimeout = 2
+
+SerialPendingTimer = Timer.New()
+SerialPendingTimer.EventHandler = function()
+  if #SerialPending > 0 then
+    LogErr("no serial answer within " .. PendingTimeout .. "s; discarding " ..
+           #SerialPending .. " pending request(s)")
+    SerialPendingClear()
+    SerialBuffer = ""
   end
-
-  print("Connecting to " .. ip .. ":" .. tostring(port))
-  ReportStatus("Initializing", "Connecting...")
-
-  local ok, err = pcall(function() TCP:Connect(ip, port) end)
-  if not ok then
-    print("Connection error: " .. tostring(err))
-    ReportStatus("Fault", "Connection Error")
-    SetControl("Connect", "Boolean", false)
-  end
 end
 
-TcpDriver.Close = function()
-  TCP:Disconnect()
+function SerialPendingPush(entry)
+  table.insert(SerialPending, entry)
+  SerialPendingTimer:Stop()
+  SerialPendingTimer:Start(PendingTimeout)
 end
 
-TcpDriver.Power = function(on)
-  SsipCommand("POWR", on and "0000000000000001" or "0000000000000000")
+function SerialPendingPop()
+  local entry = table.remove(SerialPending, 1)
+  SerialPendingTimer:Stop()
+  if #SerialPending > 0 then SerialPendingTimer:Start(PendingTimeout) end
+  return entry
 end
 
-TcpDriver.Volume = function(level)
-  SsipCommand("VOLU", string.format("%016d", level))
+function SerialPendingClear()
+  SerialPending = {}
+  SerialPendingTimer:Stop()
 end
-
-TcpDriver.Mute = function(muted)
-  SsipCommand("AMUT", muted and "0000000000000001" or "0000000000000000")
-end
-
-TcpDriver.SelectInput = function(kind, number)
-  local inputType = SsipInputType[kind]
-  if inputType == nil then
-    print("Input " .. tostring(kind) .. " is not supported over Simple IP")
-    return
-  end
-  SsipCommand("INPT", string.format("%08d%08d", inputType, number))
-end
-
-TcpDriver.Ircc = function(key)
-  local code = SsipIrKeys[key]
-  if code == nil then
-    print("No Simple IP IRCC code defined for " .. key)
-    return
-  end
-  SsipCommand("IRCC", string.format("%016d", code))
-end
-
-TcpDriver.Poll = function()
-  SsipEnquiry("POWR")
-  SsipEnquiry("VOLU")
-  SsipEnquiry("AMUT")
-  SsipEnquiry("INPT")
-end
-
------ Serial Control (RS-232) transport -----
 
 function SerialChecksum(bytes)
   local sum = 0
@@ -310,404 +269,742 @@ function SerialChecksum(bytes)
   return sum % 256
 end
 
--- Appends the checksum and packs the byte list into a string.
-function SerialFrame(bytes)
-  table.insert(bytes, SerialChecksum(bytes))
+function SerialPack(bytes)
   local chars = {}
-  for _, b in ipairs(bytes) do table.insert(chars, string.char(b)) end
+  for i, b in ipairs(bytes) do chars[i] = string.char(b) end
   return table.concat(chars)
 end
 
-function SerialEnqueue(item)
-  if #TxQueue >= TxQueueLimit then
-    print("Serial TX queue full — dropping command")
+-- tag identifies what the answer will mean; expectsData is true for queries,
+-- which return Header/Status/Size/Data.../Checksum instead of a bare 3-byte ACK.
+function SerialSend(bytes, tag, expectsData)
+  if not SerialPort then
+    LogErr("no serial pin wired to this plugin")
     return
   end
-  table.insert(TxQueue, item)
-  SerialPump()
-end
-
-function SerialPump()
-  if Pending ~= nil or #TxQueue == 0 then return end
-  if SerialPort == nil or not SerialPort.IsOpen then
-    TxQueue = {}
+  if not SerialPort.IsOpen then
+    LogErr("serial port is not open; dropping " .. tag)
     return
   end
-
-  local item = table.remove(TxQueue, 1)
-  Debug("TX: %s", BytesToHex(item.Bytes))
-
-  local ok, err = pcall(function() SerialPort:Write(item.Bytes) end)
+  local raw = SerialPack(bytes)
+  LogTx(tag .. "  " .. BytesToHex(raw))
+  local ok, err = pcall(function() SerialPort:Write(raw) end)
   if not ok then
-    print("Serial write error: " .. tostring(err))
+    LogErr("serial write failed: " .. tostring(err))
     return
   end
-
-  Pending = item
-  ReplyTimer:Start(ReplyTimeout)
+  SerialPendingPush({ Tag = tag, Data = expectsData == true })
 end
 
--- Control frame: 0x8C 0x00 <func> <len> <data...> <checksum>
-function SerialControl(func, ...)
-  local data = { ... }
-  local bytes = { 0x8C, 0x00, func, #data + 1 }
-  for _, b in ipairs(data) do table.insert(bytes, b) end
-  SerialEnqueue({ Bytes = SerialFrame(bytes), Kind = "control", Func = func })
+function SerialControl(fn, data, tag)
+  local pkt = { 0x8C, 0x00, fn, #data + 1 }
+  for _, b in ipairs(data) do table.insert(pkt, b) end
+  table.insert(pkt, SerialChecksum(pkt))
+  SerialSend(pkt, tag, false)
 end
 
--- Enquiry frame: 0x83 0x00 <func> 0xFF 0xFF <checksum>
-function SerialEnquiry(func)
-  local bytes = { 0x83, 0x00, func, 0xFF, 0xFF }
-  SerialEnqueue({ Bytes = SerialFrame(bytes), Kind = "query", Func = func })
+function SerialQuery(fn, tag)
+  local pkt = { 0x83, 0x00, fn, 0xFF, 0xFF }
+  table.insert(pkt, SerialChecksum(pkt))
+  SerialSend(pkt, tag, true)
 end
 
-function SerialApplyQuery(func, data)
-  if func == SerialFunc.Power then
-    SetControl("Power", "Boolean", data[1] == 1)
-  elseif func == SerialFunc.Volume then
-    SetControl("Volume", "Value", data[1] or 0)
-  elseif func == SerialFunc.Mute then
-    SetControl("Mute", "Boolean", data[1] == 1)
-  elseif func == SerialFunc.Input then
-    ApplyInput(SerialInputKind[data[1]], data[2])
-  end
-end
+SerialStatusText = {
+  [0x00] = "Completed",
+  [0x01] = "Upper limit exceeded",
+  [0x02] = "Lower limit exceeded",
+  [0x03] = "Command cancelled",
+  [0x04] = "Parse error / bad checksum"
+}
 
-function SerialHandleAnswer(frame)
-  Debug("RX: %s", BytesToHex(frame))
-
-  local sum = 0
-  for i = 1, #frame - 1 do sum = sum + frame:byte(i) end
-  if sum % 256 ~= frame:byte(#frame) then
-    print("Serial checksum mismatch: " .. BytesToHex(frame))
-    Pending = nil
-    ReplyTimer:Stop()
-    SerialPump()
-    return
-  end
-
-  local request = Pending
-  Pending = nil
-  ReplyTimer:Stop()
-
-  local answer = frame:byte(2)
-  if answer ~= 0x00 then
-    print(string.format("Device error (%s) on function 0x%02X",
-      SerialAnswerText[answer] or string.format("0x%02X", answer),
-      request and request.Func or 0))
-  elseif request ~= nil and request.Kind == "query" then
-    SerialApplyQuery(request.Func, { frame:byte(4, #frame - 1) })
-  end
-
-  Beat()
-  SerialPump()
-end
-
-function SerialProcessBuffer()
-  while #RxBuffer > 0 do
-    -- Every answer starts with 0x70; drop anything else to regain framing.
-    if RxBuffer:byte(1) ~= 0x70 then
-      Debug("RX: discarding stray byte %02X", RxBuffer:byte(1))
-      RxBuffer = RxBuffer:sub(2)
+function SerialParse()
+  while #SerialBuffer > 0 do
+    if SerialBuffer:byte(1) ~= 0x70 then
+      LogErr(string.format("serial resync, discarding 0x%02X", SerialBuffer:byte(1)))
+      SerialBuffer = SerialBuffer:sub(2)
     else
-      if #RxBuffer < 3 then return end
-
-      -- A successful answer to an enquiry carries a size byte; everything else
-      -- is header + answer + checksum. The pending request tells us which.
+      if #SerialBuffer < 3 then return end
+      local status  = SerialBuffer:byte(2)
+      local pending = SerialPending[1]
+      -- Only a successful answer to a query carries a size byte and payload.
+      local hasData = (status == 0x00) and pending ~= nil and pending.Data
       local frameLen = 3
-      if Pending ~= nil and Pending.Kind == "query" and RxBuffer:byte(2) == 0x00 then
-        frameLen = 3 + RxBuffer:byte(3)
-      end
-      if #RxBuffer < frameLen then return end
+      if hasData then frameLen = 3 + SerialBuffer:byte(3) end
+      if #SerialBuffer < frameLen then return end
 
-      local frame = RxBuffer:sub(1, frameLen)
-      RxBuffer = RxBuffer:sub(frameLen + 1)
-      SerialHandleAnswer(frame)
+      local frame = SerialBuffer:sub(1, frameLen)
+      SerialBuffer = SerialBuffer:sub(frameLen + 1)
+      SerialPendingPop()
+      SerialHandleFrame(frame, status, hasData, pending)
     end
   end
 end
 
-SerialDriver = {}
-
-SerialDriver.Open = function()
-  if SerialPort == nil then
-    print("No serial port available on this plugin instance")
-    ReportStatus("Missing", "No Serial Port")
-    SetControl("Connect", "Boolean", false)
+function SerialHandleFrame(frame, status, hasData, pending)
+  LogRx(BytesToHex(frame))
+  local n = #frame
+  local sum = 0
+  for i = 1, n - 1 do sum = sum + frame:byte(i) end
+  if sum % 256 ~= frame:byte(n) then
+    LogErr("serial checksum mismatch on " .. BytesToHex(frame))
     return
   end
 
-  print("Opening serial port at 9600 8N1")
-  ReportStatus("Initializing", "Opening Serial Port...")
-  RxBuffer, TxQueue, Pending = "", {}, nil
+  ResetHeartbeat()
+  SetStatus(StatusOK, "Connected (RS-232)")
 
-  local ok, err = pcall(function()
-    if SerialPort.IsOpen then SerialPort:Close() end
-    SerialPort:Open(9600, 8, "N")
-  end)
-  if not ok then
-    print("Error opening serial port: " .. tostring(err))
-    ReportStatus("Fault", "Serial Open Failed")
-    SetControl("Connect", "Boolean", false)
-  end
-end
-
-SerialDriver.Close = function()
-  ReplyTimer:Stop()
-  RxBuffer, TxQueue, Pending = "", {}, nil
-  if SerialPort ~= nil and SerialPort.IsOpen then
-    local ok, err = pcall(function() SerialPort:Close() end)
-    if not ok then print("Error closing serial port: " .. tostring(err)) end
-  end
-end
-
-SerialDriver.Power = function(on)
-  SerialControl(SerialFunc.Power, on and 0x01 or 0x00)
-end
-
-SerialDriver.Volume = function(level)
-  SerialControl(SerialFunc.Volume, 0x01, level)
-end
-
-SerialDriver.Mute = function(muted)
-  SerialControl(SerialFunc.Mute, 0x01, muted and 0x01 or 0x00)
-end
-
-SerialDriver.SelectInput = function(kind, number)
-  local inputType = SerialInputType[kind]
-  if inputType == nil then
-    print("Input " .. tostring(kind) .. " is not supported over RS-232")
+  local tag = pending and pending.Tag or "?"
+  if status ~= 0x00 then
+    LogErr("display rejected " .. tag .. ": " .. (SerialStatusText[status] or string.format("0x%02X", status)))
     return
   end
-  SerialControl(SerialFunc.Input, inputType, number)
+  if not hasData then return end
+
+  local d = {}
+  for i = 4, n - 1 do table.insert(d, frame:byte(i)) end
+
+  if tag == "power?" then
+    SetPowerFeedback(d[1] == 0x01)
+  elseif tag == "input?" then
+    SetInputFeedback(FindInput("Serial", d[1], d[2]))
+  elseif tag == "volume?" then
+    SetVolumeFeedback(d[1])
+  elseif tag == "mute?" then
+    SetMuteFeedback(d[1] == 0x01)
+  else
+    LogInfo("serial data for " .. tag .. ": " .. BytesToHex(frame))
+  end
 end
 
-SerialDriver.Ircc = function(key)
-  local pair = SerialIrKeys[key]
-  if pair == nil then
-    print("No RS-232 IR code defined for " .. key)
+SerialTransport = {
+  Start = function()
+    if System.IsEmulating then
+      SetStatus(StatusCompromised, "Serial is unavailable in emulation")
+      LogErr("serial ports do not function in Q-SYS Designer emulation")
+      return
+    end
+    if not SerialPort then
+      SetStatus(StatusMissing, "No serial pin wired")
+      LogErr("no serial pin -- wire the plugin's Serial Port pin to a Core serial port")
+      return
+    end
+    SerialBuffer = ""
+    SerialPendingClear()
+    local baud = tonumber(Controls["BaudRate"].String) or 9600
+    SetStatus(StatusInitializing, "Opening serial port at " .. baud .. " 8-N-1")
+    local ok, err = pcall(function() SerialPort:Open(baud, 8, "N", 1) end)
+    if not ok then
+      LogErr("could not open serial port: " .. tostring(err))
+      SetStatus(StatusFault, "Serial port open failed")
+    end
+  end,
+
+  Stop = function()
+    SerialPendingClear()
+    SerialBuffer = ""
+    if SerialPort and SerialPort.IsOpen then
+      pcall(function() SerialPort:Close() end)
+    end
+  end,
+
+  Power = function(on) SerialControl(0x00, { on and 0x01 or 0x00 }, "power") end,
+  Input = function(def) SerialControl(0x02, { def.SerialType, def.SerialPort }, "input") end,
+  Volume = function(v) SerialControl(0x05, { 0x01, math.floor(v) }, "volume") end,
+  -- Byte0 0x00 selects up/down mode; Byte1 0x00 = up, 0x01 = down.
+  VolumeStep = function(dir) SerialControl(0x05, { 0x00, dir > 0 and 0x00 or 0x01 }, "volumestep") end,
+  Mute = function(on) SerialControl(0x06, { 0x01, on and 0x01 or 0x00 }, "mute") end,
+
+  PictureMute = function()
+    LogErr("Picture Mute is not in the Sony RS-232 command set")
+  end,
+
+  Poll = function()
+    SerialQuery(0x00, "power?")
+    if PowerState then
+      SerialQuery(0x02, "input?")
+      SerialQuery(0x05, "volume?")
+      SerialQuery(0x06, "mute?")
+    end
+  end,
+
+  Raw = function(str)
+    local bytes = HexStringToBytes(str)
+    if #bytes == 0 then
+      LogErr("raw serial command must be hex bytes, e.g. 8C 00 00 02 01 8F")
+      return
+    end
+    SerialSend(bytes, "raw", bytes[1] == 0x83)
+  end
+}
+
+--------------------------------------------------------------------
+-- Transport: Simple IP Control (TCP 20060)
+--------------------------------------------------------------------
+
+SipPending = {}
+SIP_ENQ = "################"
+
+-- Same positional-matching hazard as serial; see PendingTimeout above.
+SipPendingTimer = Timer.New()
+SipPendingTimer.EventHandler = function()
+  if #SipPending > 0 then
+    LogErr("no Simple IP answer within " .. PendingTimeout .. "s; discarding " ..
+           #SipPending .. " pending request(s)")
+    SipPendingClear()
+  end
+end
+
+function SipPendingPush(entry)
+  table.insert(SipPending, entry)
+  SipPendingTimer:Stop()
+  SipPendingTimer:Start(PendingTimeout)
+end
+
+function SipPendingPop()
+  local entry = table.remove(SipPending, 1)
+  SipPendingTimer:Stop()
+  if #SipPending > 0 then SipPendingTimer:Start(PendingTimeout) end
+  return entry
+end
+
+function SipPendingClear()
+  SipPending = {}
+  SipPendingTimer:Stop()
+end
+
+function SipPad(n)
+  return string.format("%016d", math.floor(n))
+end
+
+function SipSend(mtype, cmd, param)
+  if not SIP.IsConnected then
+    LogErr("Simple IP socket is not connected; dropping " .. cmd)
     return
   end
-  SerialControl(SerialFunc.Ir, pair[1], pair[2])
+  local msg = "*S" .. mtype .. cmd .. param
+  LogTx(msg)
+  SIP:Write(msg .. "\n")
+  SipPendingPush({ Cmd = cmd, Enquiry = (mtype == "E") })
 end
 
-SerialDriver.Poll = function()
-  SerialEnquiry(SerialFunc.Power)
-  SerialEnquiry(SerialFunc.Volume)
-  SerialEnquiry(SerialFunc.Mute)
-  SerialEnquiry(SerialFunc.Input)
+function SipControl(cmd, param) SipSend("C", cmd, param) end
+function SipEnquire(cmd) SipSend("E", cmd, SIP_ENQ) end
+
+-- Applies a value carried by an enquiry answer or an unsolicited notify.
+function SipApply(cmd, param)
+  if cmd == "POWR" then
+    SetPowerFeedback(tonumber(param) == 1)
+  elseif cmd == "VOLU" then
+    SetVolumeFeedback(tonumber(param))
+  elseif cmd == "AMUT" then
+    SetMuteFeedback(tonumber(param) == 1)
+  elseif cmd == "PMUT" then
+    SetPictureMuteFeedback(tonumber(param) == 1)
+  elseif cmd == "INPT" then
+    SetInputFeedback(FindInput("Sip", tonumber(param:sub(1, 8)), tonumber(param:sub(9, 16))))
+  else
+    LogInfo("unhandled Simple IP command " .. cmd .. " = " .. param)
+  end
 end
 
------ Transport-neutral entry points -----
+function SipParse(line)
+  line = line:gsub("[\r\n]", "")
+  if line == "" then return end
+  LogRx(line)
 
-Driver = IsSerial and SerialDriver or TcpDriver
+  if line:sub(1, 2) ~= "*S" or #line < 23 then
+    LogErr("malformed Simple IP message: " .. line)
+    return
+  end
+
+  local mtype = line:sub(3, 3)
+  local cmd   = line:sub(4, 7)
+  local param = line:sub(8, 23)
+
+  ResetHeartbeat()
+  SetStatus(StatusOK, "Connected (Simple IP)")
+
+  if param == "FFFFFFFFFFFFFFFF" then
+    LogErr(cmd .. " returned an error")
+    if mtype == "A" then SipPendingPop() end
+    return
+  end
+  if param == "NNNNNNNNNNNNNNNN" then
+    LogErr(cmd .. " is not supported by this display")
+    if mtype == "A" then SipPendingPop() end
+    return
+  end
+
+  if mtype == "N" then
+    -- Notifies always carry a real value and are never in the pending FIFO.
+    SipApply(cmd, param)
+  elseif mtype == "A" then
+    local pending = SipPendingPop()
+    if pending == nil then
+      LogErr("unsolicited Simple IP answer for " .. cmd)
+      return
+    end
+    if pending.Cmd ~= cmd then
+      LogErr("Simple IP answer out of order: expected " .. pending.Cmd .. ", got " .. cmd)
+      SipPendingClear()
+      return
+    end
+    -- An answer to a control message is an all-zero ack, which for POWR/AMUT is
+    -- indistinguishable from a real "off" value. Only enquiries carry values.
+    if pending.Enquiry then SipApply(cmd, param) end
+  end
+end
+
+SIP = TcpSocket.New()
+SIP.ReadTimeout = 0
+SIP.WriteTimeout = 0
+SIP.ReconnectTimeout = 5
+
+SIP.Connected = function()
+  LogInfo("Simple IP socket connected")
+  SipPendingClear()
+  SetStatus(StatusOK, "Connected (Simple IP)")
+  Xport.Poll()
+end
+
+SIP.Reconnect = function()
+  LogInfo("Simple IP socket reconnecting")
+  SetStatus(StatusInitializing, "Reconnecting")
+end
+
+SIP.Data = function()
+  local line = SIP:ReadLine(TcpSocket.EOL.Lf)
+  while line do
+    SipParse(line)
+    line = SIP:ReadLine(TcpSocket.EOL.Lf)
+  end
+end
+
+SIP.Closed = function()
+  LogInfo("Simple IP socket closed")
+  SipPendingClear()
+  SetStatus(StatusNotPresent, "Socket closed")
+  ClearFeedback()
+end
+
+SIP.Error = function(sock, err)
+  LogErr("Simple IP socket error: " .. tostring(err))
+  SipPendingClear()
+  SetStatus(StatusFault, "Socket error: " .. tostring(err))
+end
+
+SIP.Timeout = function()
+  LogErr("Simple IP socket timeout")
+end
+
+SimpleIPTransport = {
+  Start = function()
+    local ip = Controls["IPAddress"].String
+    if ip == "" then
+      SetStatus(StatusMissing, "No IP address configured")
+      LogErr("set an IP address on the Setup page")
+      return
+    end
+    local port = tonumber(Controls["Port"].String) or 20060
+    SipPendingClear()
+    SetStatus(StatusInitializing, "Connecting to " .. ip .. ":" .. port)
+    LogInfo("connecting to " .. ip .. ":" .. port)
+    SIP:Connect(ip, port)
+  end,
+
+  Stop = function()
+    SipPendingClear()
+    SIP:Disconnect()
+  end,
+
+  Power = function(on) SipControl("POWR", SipPad(on and 1 or 0)) end,
+  Input = function(def) SipControl("INPT", string.format("%08d%08d", def.SipType, def.SipPort)) end,
+  Volume = function(v) SipControl("VOLU", SipPad(v)) end,
+
+  -- Simple IP has no relative volume command; step from the last known value.
+  VolumeStep = function(dir)
+    local base = VolumeState or 0
+    local target = math.min(100, math.max(0, base + dir))
+    SipControl("VOLU", SipPad(target))
+  end,
+
+  Mute = function(on) SipControl("AMUT", SipPad(on and 1 or 0)) end,
+  PictureMute = function(on) SipControl("PMUT", SipPad(on and 1 or 0)) end,
+
+  Poll = function()
+    SipEnquire("POWR")
+    if PowerState then
+      SipEnquire("INPT")
+      SipEnquire("VOLU")
+      SipEnquire("AMUT")
+      SipEnquire("PMUT")
+    end
+  end,
+
+  Raw = function(str)
+    local msg = str:gsub("[\r\n]", "")
+    if msg:sub(1, 2) ~= "*S" or #msg < 23 then
+      LogErr("raw Simple IP command must be a 23-character message, e.g. *SEPOWR################")
+      return
+    end
+    SipSend(msg:sub(3, 3), msg:sub(4, 7), msg:sub(8, 23))
+  end
+}
+
+--------------------------------------------------------------------
+-- Transport: REST API (JSON-RPC over HTTP POST)
+--------------------------------------------------------------------
+
+RestId = 0
+
+-- params is pre-rendered JSON so an empty list stays "[]". rapidjson encodes an
+-- empty Lua table as "{}", which the display rejects.
+function RestPost(service, method, version, paramsJson, tag)
+  local ip = Controls["IPAddress"].String
+  if ip == "" then
+    LogErr("set an IP address on the Setup page")
+    return
+  end
+  local port = tonumber(Controls["Port"].String) or 80
+  local url = string.format("http://%s:%d/sony/%s", ip, port, service)
+
+  RestId = (RestId % 2147483646) + 1
+  local body = string.format('{"method":"%s","id":%d,"params":%s,"version":"%s"}',
+                             method, RestId, paramsJson, version)
+  LogTx(url .. "  " .. body)
+
+  HttpClient.Upload({
+    Url = url,
+    Method = "POST",
+    Headers = {
+      ["Content-Type"] = "application/json",
+      ["X-Auth-PSK"] = Controls["Password"].String
+    },
+    Data = body,
+    Timeout = 10,
+    EventHandler = function(tbl, code, data, err, headers)
+      RestResponse(tag, code, data, err)
+    end
+  })
+end
+
+function RestResponse(tag, code, data, err)
+  if code ~= 200 then
+    LogErr(string.format("HTTP %s on %s: %s", tostring(code), tag, tostring(err)))
+    SetStatus(StatusFault, "HTTP " .. tostring(code))
+    return
+  end
+  LogRx(tostring(data))
+
+  local ok, resp = pcall(rapidjson.decode, data)
+  if not ok or type(resp) ~= "table" then
+    LogErr("could not decode JSON response: " .. tostring(data))
+    return
+  end
+  if resp.error ~= nil then
+    LogErr("API error on " .. tag .. ": " .. rapidjson.encode(resp.error))
+    SetStatus(StatusCompromised, "API error on " .. tag)
+    return
+  end
+
+  ResetHeartbeat()
+  SetStatus(StatusOK, "Connected (REST API)")
+
+  local result = resp.result
+  if type(result) ~= "table" then return end
+
+  if tag == "power?" then
+    local r = result[1]
+    if type(r) == "table" then SetPowerFeedback(r.status == "active") end
+
+  elseif tag == "volume?" then
+    -- result[1] is an array of per-target volume objects.
+    local list = result[1]
+    if type(list) == "table" then
+      local chosen = nil
+      for _, entry in ipairs(list) do
+        if type(entry) == "table" and (chosen == nil or entry.target == "speaker") then
+          chosen = entry
+        end
+      end
+      if chosen then
+        SetVolumeFeedback(tonumber(chosen.volume))
+        if chosen.mute ~= nil then SetMuteFeedback(chosen.mute == true) end
+      end
+    end
+
+  elseif tag == "input?" then
+    local r = result[1]
+    if type(r) == "table" and r.uri then
+      SetInputFeedback(FindInput("Rest", r.uri))
+    end
+  end
+end
+
+RestTransport = {
+  Start = function()
+    local ip = Controls["IPAddress"].String
+    if ip == "" then
+      SetStatus(StatusMissing, "No IP address configured")
+      LogErr("set an IP address on the Setup page")
+      return
+    end
+    -- HTTP is stateless; "connected" simply means polling is allowed to run.
+    SetStatus(StatusInitializing, "Querying " .. ip)
+    RestTransport.Poll()
+  end,
+
+  Stop = function() end,
+
+  Power = function(on)
+    RestPost("system", "setPowerStatus", "1.0",
+             string.format('[{"status":"%s"}]', on and "active" or "standby"), "power")
+  end,
+
+  Input = function(def)
+    RestPost("avContent", "setPlayContent", "1.0",
+             string.format('[{"uri":"%s"}]', def.RestUri), "input")
+  end,
+
+  Volume = function(v)
+    RestPost("audio", "setAudioVolume", "1.2",
+             string.format('[{"volume":"%d","target":"speaker","ui":"on"}]', math.floor(v)), "volume")
+  end,
+
+  -- The REST API accepts a signed relative value as the volume string.
+  VolumeStep = function(dir)
+    RestPost("audio", "setAudioVolume", "1.2",
+             string.format('[{"volume":"%s1","target":"speaker","ui":"on"}]', dir > 0 and "+" or "-"),
+             "volumestep")
+  end,
+
+  Mute = function(on)
+    RestPost("audio", "setAudioMute", "1.0",
+             string.format('[{"status":%s}]', on and "true" or "false"), "mute")
+  end,
+
+  PictureMute = function()
+    LogErr("Picture Mute is not in the published Sony REST API reference")
+  end,
+
+  Poll = function()
+    RestPost("system", "getPowerStatus", "1.0", "[]", "power?")
+    if PowerState then
+      RestPost("audio", "getVolumeInformation", "1.0", "[]", "volume?")
+      RestPost("avContent", "getPlayingContentInfo", "1.0", "[]", "input?")
+    end
+  end,
+
+  Raw = function(str)
+    local service, method, version, params = str:match("^%s*([^|]+)|([^|]+)|([^|]+)|(.+)%s*$")
+    if not service then
+      LogErr("raw REST command format is service|method|version|paramsJSON, e.g. system|getPowerStatus|1.0|[]")
+      return
+    end
+    RestPost(service, method, version, params, "raw")
+  end
+}
+
+--------------------------------------------------------------------
+-- Polling
+--------------------------------------------------------------------
+
+PollTimer = Timer.New()
+
+PollTimer.EventHandler = function()
+  if Controls["Connect"].Boolean and Controls["PollEnable"].Boolean and Xport then
+    Xport.Poll()
+  end
+end
+
+--------------------------------------------------------------------
+-- Initialization
+--------------------------------------------------------------------
+
+function ApplyControlDefaults()
+  if Controls["Port"] and Controls["Port"].String == "" then
+    Controls["Port"].String = DefaultPort
+  end
+  if Controls["BaudRate"] then
+    Controls["BaudRate"].Choices = BaudChoices
+    if Controls["BaudRate"].String == "" then Controls["BaudRate"].String = "9600" end
+  end
+  Controls["DebugPrint"].Choices = DebugChoices
+  if Controls["DebugPrint"].String == "" then Controls["DebugPrint"].String = "Tx/Rx" end
+  if Controls["PollInterval"].Value < 1 then Controls["PollInterval"].Value = 5 end
+end
 
 function Initialize()
-  Driver.Open()
-end
+  LogInfo("initializing -- control method: " .. ControlMethod)
 
-function Disconnect()
   PollTimer:Stop()
   HeartbeatTimer:Stop()
-  Driver.Close()
-  SetControl("Connect", "Boolean", false)
-  ReportStatus("Missing", "Disconnected")
-  print("Disconnected")
+  if Xport then Xport.Stop() end
+
+  ApplyControlDefaults()
+  ClearFeedback()
+
+  if IsSerial then
+    Xport = SerialTransport
+  elseif IsSimpleIP then
+    Xport = SimpleIPTransport
+  else
+    Xport = RestTransport
+  end
+
+  if not Controls["Connect"].Boolean then
+    SetStatus(StatusNotPresent, "Disconnected")
+    Controls["PowerStatus"].Boolean = false
+    Controls["PowerToggle"].Boolean = false
+    return
+  end
+
+  Xport.Start()
+
+  if Controls["PollEnable"].Boolean then
+    PollTimer:Start(PollSeconds())
+    ResetHeartbeat()
+  end
 end
+
 -- End Functions ---
 
 --------------------
 -- EventHandlers ---
 --------------------
-if IsSerial then
 
-  SerialPort.Connected = function()
-    print("Serial port opened")
-    ReportStatus("Initializing", "Port Open — Polling")
-    SetControl("Connect", "Boolean", true)
-    RxBuffer, TxQueue, Pending = "", {}, nil
-    PollTimer:Start(PollInterval)
-    HeartbeatTimer:Start(HeartbeatTimeout)
-    Driver.Poll()
-  end
-
-  SerialPort.Reconnect = function()
-    print("Serial port reconnecting...")
-    ReportStatus("Initializing", "Reconnecting...")
-  end
-
-  SerialPort.Data = function(port)
-    RxBuffer = RxBuffer .. port:Read(port.BufferLength)
-    SerialProcessBuffer()
-  end
-
-  SerialPort.Closed = function()
-    print("Serial port closed")
-    PollTimer:Stop()
-    HeartbeatTimer:Stop()
-    ReplyTimer:Stop()
-    RxBuffer, TxQueue, Pending = "", {}, nil
-    ReportStatus("Missing", "Port Closed")
-  end
-
-  SerialPort.Error = function(port, err)
-    print("Serial port error: " .. tostring(err))
-    PollTimer:Stop()
-    ReplyTimer:Stop()
-    RxBuffer, TxQueue, Pending = "", {}, nil
-    ReportStatus("Fault", "Serial Error: " .. tostring(err))
-  end
-
-  ReplyTimer.EventHandler = function()
-    ReplyTimer:Stop()
-    if Pending ~= nil then
-      print(string.format("No answer to function 0x%02X within %.1fs", Pending.Func, ReplyTimeout))
-    end
-    Pending = nil
-    RxBuffer = ""
-    SerialPump()
-  end
-
-else
-
-  TCP.Connected = function()
-    print("Connected to " .. Controls["IPAddress"].String)
-    SetControl("Connect", "Boolean", true)
-    ReportStatus("OK", "Connected")
-    PollTimer:Start(PollInterval)
-    HeartbeatTimer:Start(HeartbeatTimeout)
-    Driver.Poll()
-  end
-
-  TCP.Reconnect = function()
-    print("Reconnecting to " .. Controls["IPAddress"].String .. "...")
-    ReportStatus("Initializing", "Reconnecting...")
-  end
-
-  TCP.Data = function()
-    local line = TCP:ReadLine(TcpSocket.EOL.Custom, "\n")
-    while line do
-      line = line:gsub("\r", "")
-      if #line > 0 then SsipParse(line) end
-      line = TCP:ReadLine(TcpSocket.EOL.Custom, "\n")
-    end
-  end
-
-  TCP.Closed = function()
-    print("Socket closed")
-    PollTimer:Stop()
-    HeartbeatTimer:Stop()
-    SetControl("Connect", "Boolean", false)
-    ReportStatus("Missing", "Disconnected")
-  end
-
-  TCP.Error = function(sock, err)
-    print("Socket error: " .. tostring(err))
-    PollTimer:Stop()
-    HeartbeatTimer:Stop()
-    SetControl("Connect", "Boolean", false)
-    ReportStatus("Fault", "Error: " .. tostring(err))
-  end
-
-  TCP.Timeout = function()
-    print("Socket timeout")
-    ReportStatus("Fault", "Timeout")
-  end
-
-  -- IP or port changed: drop the connection so the user can reconnect.
-  Controls["IPAddress"].EventHandler = Guarded("IPAddress", function()
-    if Controls["Connect"].Boolean then Disconnect() end
-  end)
-
-  Controls["Port"].EventHandler = Guarded("Port", function()
-    if Controls["Connect"].Boolean then Disconnect() end
-  end)
-
+Controls["Connect"].EventHandler = function()
+  Initialize()
 end
 
-PollTimer.EventHandler = function()
-  Driver.Poll()
-end
-
-HeartbeatTimer.EventHandler = function()
-  print("Heartbeat lost — reinitializing")
-  ReportStatus("Fault", "No Response")
-  if Controls["Connect"].Boolean then
-    Driver.Close()
-    Timer.CallAfter(function()
-      if Controls["Connect"].Boolean then Driver.Open() end
-    end, 2)
-  end
-end
-
--- Connect / Disconnect
-Controls["Connect"].EventHandler = Guarded("Connect", function(ctl)
+Controls["PollEnable"].EventHandler = function(ctl)
   if ctl.Boolean then
-    Initialize()
+    PollTimer:Start(PollSeconds())
+    ResetHeartbeat()
+    if Controls["Connect"].Boolean and Xport then Xport.Poll() end
   else
-    Disconnect()
+    PollTimer:Stop()
+    HeartbeatTimer:Stop()
   end
-end)
+end
 
--- Power
-Controls["Power"].EventHandler = Guarded("Power", function(ctl)
-  Driver.Power(ctl.Boolean)
-end)
+Controls["PollInterval"].EventHandler = function()
+  if Controls["PollEnable"].Boolean then
+    PollTimer:Stop()
+    PollTimer:Start(PollSeconds())
+    ResetHeartbeat()
+  end
+end
 
--- Volume
-Controls["Volume"].EventHandler = Guarded("Volume", function(ctl)
-  local level = math.max(0, math.min(100, math.floor(ctl.Value + 0.5)))
-  Driver.Volume(level)
-end)
+------------ Power ------------
 
--- Mute
-Controls["Mute"].EventHandler = Guarded("Mute", function(ctl)
-  Driver.Mute(ctl.Boolean)
-end)
+Controls["PowerOn"].EventHandler = function()
+  if Xport then Xport.Power(true) end
+end
 
--- Input
-Controls["Input"].EventHandler = Guarded("Input", function(ctl)
-  local item = InputByLabel(ctl.String)
-  if item == nil then
-    print("Unknown input: " .. ctl.String)
+Controls["PowerOff"].EventHandler = function()
+  if Xport then Xport.Power(false) end
+end
+
+-- The Sony RS-232 and REST command sets have no discrete power-toggle command,
+-- so the toggle always resolves to a discrete on/off against the last known
+-- state. Matching PowerState means this write came from SetPowerFeedback, not a
+-- user press, so nothing is sent.
+Controls["PowerToggle"].EventHandler = function(ctl)
+  if PowerState ~= nil and ctl.Boolean == PowerState then return end
+  if Xport then Xport.Power(ctl.Boolean) end
+end
+
+------------ Inputs ------------
+
+for _, def in ipairs(InputDefs) do
+  local d = def
+  Controls[d.Ctl].EventHandler = function(ctl)
+    if not ctl.Boolean then
+      -- Inputs behave as a radio group: deselecting the active input is not a
+      -- meaningful action, so put the button back.
+      if CurrentInputCtl == d.Ctl then ctl.Boolean = true end
+      return
+    end
+    if CurrentInputCtl == d.Ctl then return end
+    if Xport then Xport.Input(d) end
+  end
+end
+
+------------ Audio / picture ------------
+
+Controls["Volume"].EventHandler = function(ctl)
+  local v = math.floor(ctl.Value + 0.5)
+  if v == VolumeState then return end
+  VolumeState = v
+  if Xport then Xport.Volume(v) end
+end
+
+Controls["VolumeUp"].EventHandler = function()
+  if Xport then Xport.VolumeStep(1) end
+end
+
+Controls["VolumeDown"].EventHandler = function()
+  if Xport then Xport.VolumeStep(-1) end
+end
+
+Controls["AudioMute"].EventHandler = function(ctl)
+  if ctl.Boolean == MuteState then return end
+  if Xport then Xport.Mute(ctl.Boolean) end
+end
+
+if Controls["PictureMute"] then
+  Controls["PictureMute"].EventHandler = function(ctl)
+    if ctl.Boolean == PictureMuteState then return end
+    if Xport then Xport.PictureMute(ctl.Boolean) end
+  end
+end
+
+------------ Debug ------------
+
+Controls["SendCommand"].EventHandler = function()
+  local cmd = Controls["TxCommand"].String
+  if cmd == "" then
+    LogErr("nothing to send -- enter a command first")
     return
   end
-  Driver.SelectInput(item.Kind, item.Number)
-end)
-
--- Channel and navigation, all routed through the driver's IR emulation
-NavButtons = {
-  ["Channel Up"] = "ChannelUp",
-  ["Channel Down"] = "ChannelDown",
-  ["Up"] = "Up",
-  ["Down"] = "Down",
-  ["Left"] = "Left",
-  ["Right"] = "Right",
-  ["OK"] = "Select",
-  ["Home"] = "Home",
-  ["Back"] = "Return"
-}
-
-for name, key in pairs(NavButtons) do
-  local irKey = key
-  Controls[name].EventHandler = function()
-    Driver.Ircc(irKey)
-  end
+  if Xport then Xport.Raw(cmd) end
 end
+
+Controls["DebugPrint"].EventHandler = function(ctl)
+  print("Debug print level set to " .. ctl.String)
+end
+
 --End Eventhandlers-
 
 -- Initialize --
-if not IsSerial and Controls["Port"].String == "" then
-  SetControl("Port", "String", "20060")
-end
 
-ReportStatus("Missing", "Not Connected")
-
+-- Serial ports must not be locals (garbage collection) and must not be opened
+-- immediately -- Sony recommends letting the port settle for a second first.
 if IsSerial then
-  -- Serial pins are not reliably openable for the first second of runtime.
-  Timer.CallAfter(function()
-    if Controls["Connect"].Boolean then Driver.Open() end
-  end, 1)
-elseif Controls["Connect"].Boolean then
-  Driver.Open()
+  SerialPort = SerialPorts[1]
+  if SerialPort then
+    SerialPort.Data = function(port)
+      SerialBuffer = SerialBuffer .. port:Read(port.BufferLength)
+      SerialParse()
+    end
+    SerialPort.Connected = function()
+      -- Fires regardless of whether a display is actually attached, so this is
+      -- deliberately not treated as an OK status. The poll response is.
+      LogInfo("serial port opened")
+    end
+    SerialPort.Closed = function()
+      LogInfo("serial port closed")
+      SetStatus(StatusNotPresent, "Serial port closed")
+    end
+    SerialPort.Error = function(port, err)
+      LogErr("serial port error: " .. tostring(err))
+      SetStatus(StatusFault, "Serial error: " .. tostring(err))
+    end
+    SerialPort.Timeout = function(port, err)
+      LogErr("serial port timeout: " .. tostring(err))
+    end
+  end
 end
+
+Timer.CallAfter(Initialize, 1)

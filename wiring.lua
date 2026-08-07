@@ -1,1 +1,1 @@
--- No component wiring required
+-- No embedded components, so there is nothing to wire.

@@ -1,30 +1,53 @@
--- Setup Controls
--- Host and port are only meaningful over TCP/IP. RS-232 gets its endpoint from
--- the serial pin, and its line settings are fixed by the Sony spec (9600 8N1).
-if props["Connection Method"].Value == "TCP/IP" then
+local method    = props["Control Method"].Value
+local hdmiCount = props["HDMI Input Count"].Value
+local isSerial  = (method == "RS-232")
+local isSimpleIP = (method == "TCP/IP (Simple IP)")
+local isRest    = (method == "HTTP (REST API)")
+
+--------------------------------------------------
+-- Setup page -- connection settings as controls --
+--------------------------------------------------
+
+-- IP transports need an address and port. RS-232 gets its connection from the
+-- wired serial pin instead, so those controls are simply not generated.
+if not isSerial then
   table.insert(ctrls, {
     Name = "IPAddress",
     ControlType = "Text",
     Count = 1,
     UserPin = true,
-    PinStyle = "Input"
+    PinStyle = "Both"
   })
   table.insert(ctrls, {
     Name = "Port",
     ControlType = "Text",
     Count = 1,
     UserPin = true,
-    PinStyle = "Input"
+    PinStyle = "Both"
   })
 end
-table.insert(ctrls, {
-  Name = "Status",
-  ControlType = "Indicator",
-  IndicatorType = "Status",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Output"
-})
+
+-- Pre-Shared Key for the REST API (sent as the X-Auth-PSK header).
+if isRest then
+  table.insert(ctrls, {
+    Name = "Password",
+    ControlType = "Text",
+    Count = 1,
+    UserPin = true,
+    PinStyle = "Both"
+  })
+end
+
+if isSerial then
+  table.insert(ctrls, {
+    Name = "BaudRate",
+    ControlType = "Text",
+    Count = 1,
+    UserPin = true,
+    PinStyle = "Both"
+  })
+end
+
 table.insert(ctrls, {
   Name = "Connect",
   ControlType = "Button",
@@ -34,9 +57,17 @@ table.insert(ctrls, {
   PinStyle = "Both"
 })
 
--- Power
 table.insert(ctrls, {
-  Name = "Power",
+  Name = "Status",
+  ControlType = "Indicator",
+  IndicatorType = "Status",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Output"
+})
+
+table.insert(ctrls, {
+  Name = "PollEnable",
   ControlType = "Button",
   ButtonType = "Toggle",
   Count = 1,
@@ -44,7 +75,127 @@ table.insert(ctrls, {
   PinStyle = "Both"
 })
 
--- Audio
+table.insert(ctrls, {
+  Name = "PollInterval",
+  ControlType = "Knob",
+  ControlUnit = "Integer",
+  Min = 1,
+  Max = 60,
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "DebugPrint",
+  ControlType = "Text",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+--------------------------------------------------
+-- Control page -- power                        --
+--------------------------------------------------
+
+table.insert(ctrls, {
+  Name = "PowerOn",
+  ControlType = "Button",
+  ButtonType = "Trigger",
+  Icon = "Power",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "PowerOff",
+  ControlType = "Button",
+  ButtonType = "Trigger",
+  Icon = "Power",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+-- Toggle carries the power-state feedback: its Boolean tracks the display's
+-- actual polled state, so it reads correctly even after a front-panel change.
+table.insert(ctrls, {
+  Name = "PowerToggle",
+  ControlType = "Button",
+  ButtonType = "Toggle",
+  Icon = "Power",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "PowerStatus",
+  ControlType = "Indicator",
+  IndicatorType = "Led",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Output"
+})
+
+table.insert(ctrls, {
+  Name = "PowerStatusText",
+  ControlType = "Indicator",
+  IndicatorType = "Text",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Output"
+})
+
+--------------------------------------------------
+-- Control page -- inputs                       --
+--------------------------------------------------
+
+-- Individually named, property-driven. Toggle type so the button itself carries
+-- the "this input is currently selected" feedback.
+for i = 1, hdmiCount do
+  table.insert(ctrls, {
+    Name = "InputHDMI" .. i,
+    ControlType = "Button",
+    ButtonType = "Toggle",
+    Count = 1,
+    UserPin = true,
+    PinStyle = "Both"
+  })
+end
+
+table.insert(ctrls, {
+  Name = "InputComposite",
+  ControlType = "Button",
+  ButtonType = "Toggle",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "InputComponent",
+  ControlType = "Button",
+  ButtonType = "Toggle",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "CurrentInput",
+  ControlType = "Indicator",
+  IndicatorType = "Text",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Output"
+})
+
+--------------------------------------------------
+-- Control page -- audio / picture              --
+--------------------------------------------------
+
 table.insert(ctrls, {
   Name = "Volume",
   ControlType = "Knob",
@@ -55,8 +206,27 @@ table.insert(ctrls, {
   UserPin = true,
   PinStyle = "Both"
 })
+
 table.insert(ctrls, {
-  Name = "Mute",
+  Name = "VolumeUp",
+  ControlType = "Button",
+  ButtonType = "Trigger",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "VolumeDown",
+  ControlType = "Button",
+  ButtonType = "Trigger",
+  Count = 1,
+  UserPin = true,
+  PinStyle = "Both"
+})
+
+table.insert(ctrls, {
+  Name = "AudioMute",
   ControlType = "Button",
   ButtonType = "Toggle",
   Count = 1,
@@ -64,87 +234,46 @@ table.insert(ctrls, {
   PinStyle = "Both"
 })
 
--- Input Selection
+-- Picture Mute exists only in the Simple IP command set (PMUT). It is absent from
+-- both the RS-232 command table and the published REST API reference, so the control
+-- is not generated at all on those transports rather than sitting there dead.
+if isSimpleIP then
+  table.insert(ctrls, {
+    Name = "PictureMute",
+    ControlType = "Button",
+    ButtonType = "Toggle",
+    Count = 1,
+    UserPin = true,
+    PinStyle = "Both"
+  })
+end
+
+--------------------------------------------------
+-- Debug page                                   --
+--------------------------------------------------
+
 table.insert(ctrls, {
-  Name = "Input",
+  Name = "TxCommand",
   ControlType = "Text",
   Count = 1,
   UserPin = true,
   PinStyle = "Both"
 })
 
--- Channel
 table.insert(ctrls, {
-  Name = "Channel Up",
+  Name = "SendCommand",
   ControlType = "Button",
   ButtonType = "Trigger",
   Count = 1,
   UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "Channel Down",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
+  PinStyle = "Both"
 })
 
--- Navigation
 table.insert(ctrls, {
-  Name = "Up",
-  ControlType = "Button",
-  ButtonType = "Trigger",
+  Name = "RxLog",
+  ControlType = "Indicator",
+  IndicatorType = "Text",
   Count = 1,
   UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "Down",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "Left",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "Right",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "OK",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "Back",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
-})
-table.insert(ctrls, {
-  Name = "Home",
-  ControlType = "Button",
-  ButtonType = "Trigger",
-  Count = 1,
-  UserPin = true,
-  PinStyle = "Input"
+  PinStyle = "Output"
 })

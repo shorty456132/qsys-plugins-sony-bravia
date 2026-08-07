@@ -1,1 +1,1 @@
--- No embedded components required
+-- No embedded Q-SYS components are used by this plugin.

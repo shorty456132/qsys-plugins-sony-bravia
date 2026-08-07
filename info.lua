@@ -1,8 +1,8 @@
 PluginInfo = {
-  Name = "Sony~Bravia TV",
-  Version = "1.1.0",
-  BuildVersion = "1.1.0.0",
-  Id = "85a686b2-6c05-4bb7-b20d-cf9419f02b8e",
-  Author = "Q-SYS Plugin Creator",
-  Description = "Controls Sony Bravia displays over TCP (Simple IP Control, default port 20060) or RS-232C (Serial Control, 9600 8N1). Transport is selected with the Connection Method property."
+  Name = "Sony~BRAVIA Professional Display",
+  Version = "1.0.0",
+  BuildVersion = "1.0.0.0",
+  Id = "7d3f1a94-2c68-4be5-91af-0e6b8d52c7a3",
+  Author = "Andrew Laiacano",
+  Description = "Control and feedback for Sony BRAVIA Professional Displays over RS-232, Simple IP Control (TCP 20060), or the JSON-RPC REST API. Discrete power on/off plus a toggle with live power-state feedback, input select, volume, audio mute, and picture mute."
 }

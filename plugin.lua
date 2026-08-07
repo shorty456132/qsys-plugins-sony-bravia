@@ -1,40 +1,22 @@
--- Sony Bravia TV Plugin
--- by Q-SYS Plugin Creator
--- 2026-02-23
+-- Sony BRAVIA Professional Display
+-- by Andrew Laiacano
+-- 2026-08-07
 
 -- Information block for the plugin
 --[[ #include "info.lua" ]]
 
 -- Define the color of the plugin object in the design
 function GetColor(props)
-  return { 0, 50, 130 }  -- Sony blue
+  return { 25, 45, 90 }
 end
 
 -- The name that will initially display when dragged into a design
 function GetPrettyName(props)
-  return "Sony Bravia TV v" .. PluginInfo.Version
-end
-
--- Input sources offered by the plugin. Shared by the layout (ComboBox choices) and
--- the runtime (command lookup), so it lives at file scope where both can see it.
--- Kind is transport-neutral; each driver maps it to its own wire value.
-InputList = {
-  { Label = "HDMI 1",      Kind = "HDMI",      Number = 1 },
-  { Label = "HDMI 2",      Kind = "HDMI",      Number = 2 },
-  { Label = "HDMI 3",      Kind = "HDMI",      Number = 3 },
-  { Label = "HDMI 4",      Kind = "HDMI",      Number = 4 },
-  { Label = "Composite 1", Kind = "Composite", Number = 1 },
-  { Label = "Component 1", Kind = "Component", Number = 1 },
-  { Label = "PC 1",        Kind = "PC",        Number = 1 }
-}
-
-InputChoices = {}
-for _, item in ipairs(InputList) do
-  table.insert(InputChoices, item.Label)
+  return "Sony BRAVIA Display -- " .. props["Control Method"].Value .. " -- v" .. PluginInfo.Version
 end
 
 -- Optional function used if plugin has multiple pages
-PageNames = { "Control", "Setup" }
+PageNames = { "Control", "Setup", "Debug" }  --List the pages within the plugin
 function GetPages(props)
   local pages = {}
   --[[ #include "pages.lua" ]]
@@ -45,7 +27,7 @@ end
 function GetModel(props)
   local model = {}
   --[[ #include "model.lua" ]]
-  return model
+ return model
 end
 
 -- Define User configurable Properties of the plugin
@@ -89,7 +71,7 @@ function GetControls(props)
   return ctrls
 end
 
--- Layout of controls and graphics for the plugin UI to display
+--Layout of controls and graphics for the plugin UI to display
 function GetControlLayout(props)
   local layout = {}
   local graphics = {}
@@ -97,7 +79,7 @@ function GetControlLayout(props)
   return layout, graphics
 end
 
--- Start event based logic
+--Start event based logic
 if Controls then
   --[[ #include "runtime.lua" ]]
 end

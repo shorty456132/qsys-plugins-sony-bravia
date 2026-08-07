@@ -1,13 +1,24 @@
--- Transport is a design-time choice: it changes which pins and setup controls exist.
+-- Transport selection. This is genuinely design-time: it changes which pins the
+-- plugin block exposes (RS-232 adds a serial pin) and which Setup controls exist.
 table.insert(props, {
-  Name = "Connection Method",
+  Name = "Control Method",
   Type = "enum",
-  Choices = { "TCP/IP", "RS-232" },
-  Value = "TCP/IP"
+  Choices = { "RS-232", "TCP/IP (Simple IP)", "HTTP (REST API)" },
+  Value = "TCP/IP (Simple IP)"
+})
+
+-- Drives the number of discrete HDMI select buttons that get generated.
+table.insert(props, {
+  Name = "HDMI Input Count",
+  Type = "integer",
+  Value = 4,
+  Min = 1,
+  Max = 4
 })
 
 table.insert(props, {
-  Name = "Debug Print",
-  Type = "boolean",
-  Value = false
+  Name = "Model",
+  Type = "enum",
+  Choices = { "Generic BRAVIA", "BZ Series", "EZ Series", "X Series" },
+  Value = "Generic BRAVIA"
 })
