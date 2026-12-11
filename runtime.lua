@@ -228,11 +228,16 @@ end
 --------------------------------------------------------------------
 
 SerialBuffer  = ""
+
+-- Outbound queue. Only SerialPending[1] is ever on the wire: the display parses
+-- back-to-back packets as one malformed packet (answers 70 04 74 once and drops
+-- the rest), so each packet waits for the previous one's answer. Entries carry
+-- their bytes (Raw) so the next one can be written when an answer pops the head.
 SerialPending = {}
 
 -- Answers are matched to requests positionally, so a single dropped answer would
--- desynchronize the queue for good. Anything still outstanding after this many
--- seconds is discarded and the queue resynchronizes on the next poll.
+-- desynchronize the queue for good. If the packet on the wire is unanswered after
+-- this many seconds, the whole queue is discarded and resynchronizes on the next poll.
 PendingTimeout = 2
 
 SerialPendingTimer = Timer.New()
@@ -245,16 +250,32 @@ SerialPendingTimer.EventHandler = function()
   end
 end
 
-function SerialPendingPush(entry)
-  table.insert(SerialPending, entry)
+-- Writes the head of the queue and arms the answer timeout. A head that cannot
+-- be written is dropped so it cannot stall the requests behind it.
+function SerialTransmitHead()
   SerialPendingTimer:Stop()
-  SerialPendingTimer:Start(PendingTimeout)
+  while #SerialPending > 0 do
+    local entry = SerialPending[1]
+    LogTx(entry.Tag .. "  " .. BytesToHex(entry.Raw))
+    local ok, err = pcall(function() SerialPort:Write(entry.Raw) end)
+    if ok then
+      SerialPendingTimer:Start(PendingTimeout)
+      return
+    end
+    LogErr("serial write failed: " .. tostring(err))
+    table.remove(SerialPending, 1)
+  end
 end
 
+function SerialPendingPush(entry)
+  table.insert(SerialPending, entry)
+  if #SerialPending == 1 then SerialTransmitHead() end
+end
+
+-- Removes the answered head and puts the next queued packet on the wire.
 function SerialPendingPop()
   local entry = table.remove(SerialPending, 1)
-  SerialPendingTimer:Stop()
-  if #SerialPending > 0 then SerialPendingTimer:Start(PendingTimeout) end
+  SerialTransmitHead()
   return entry
 end
 
@@ -286,14 +307,7 @@ function SerialSend(bytes, tag, expectsData)
     LogErr("serial port is not open; dropping " .. tag)
     return
   end
-  local raw = SerialPack(bytes)
-  LogTx(tag .. "  " .. BytesToHex(raw))
-  local ok, err = pcall(function() SerialPort:Write(raw) end)
-  if not ok then
-    LogErr("serial write failed: " .. tostring(err))
-    return
-  end
-  SerialPendingPush({ Tag = tag, Data = expectsData == true })
+  SerialPendingPush({ Tag = tag, Data = expectsData == true, Raw = SerialPack(bytes) })
 end
 
 function SerialControl(fn, data, tag)

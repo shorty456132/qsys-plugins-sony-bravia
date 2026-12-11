@@ -15,7 +15,7 @@ import re
 import sys
 from lupa import LuaRuntime
 
-PLUGIN_DIR = r"C:\Users\alaia\OneDrive\Documents\QSC\GithubPlugins\qsys-plugin-creator\Sony-Bravia-Display"
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 INCLUDE_PATTERN = re.compile(r'^(\s*)--\[\[\s*#include\s+"([^"]+)"\s*\]\]')
 
 failures = []
@@ -331,6 +331,7 @@ def serial_case(label, control, value, expected):
     g.Press(control, value)
     got = g.LastHex()
     check(got == expected, f"RS-232 {label} = {got}  (Sony doc: {expected})")
+    feed(0x70, 0x00, 0x70)  # ACK, so the next command is released onto the wire
 
 
 def feed(*byte_vals):
@@ -347,9 +348,13 @@ serial_case("volume down", "VolumeDown", None, "8C 00 05 03 00 01 95")
 serial_case("mute on",  "AudioMute", True,  "8C 00 06 03 01 01 97")
 serial_case("mute off", "AudioMute", False, "8C 00 06 03 01 00 96")
 
-# None of the commands above were answered, so the pending FIFO is full of stale
-# entries. Firing the purge timer is what a real 2s silence would do.
-check(len(g.SerialPending) == 9, "RS-232: unanswered commands accumulate in the FIFO")
+# Unanswered commands stay queued behind the one on the wire. Firing the purge
+# timer is what a real 2s silence would do.
+g.ClearTx()
+g.Press("PowerOn", None)
+g.Press("PowerOff", None)
+g.Press("VolumeUp", None)
+check(len(g.SerialPending) == 3, "RS-232: unanswered commands accumulate in the FIFO")
 g.SerialPendingTimer.EventHandler()
 check(len(g.SerialPending) == 0 and len(g.SerialBuffer) == 0,
       "RS-232: pending timeout purges the FIFO so it can resynchronize")
@@ -399,6 +404,52 @@ g.SerialPendingClear()
 g.Xport.Poll()
 feed(0xAA, 0x70, 0x00, 0x02, 0x01, 0x73)
 check(g.PowerState is True, "RS-232: resyncs past a garbage byte and reads the next frame")
+
+# The display parses back-to-back packets as one malformed packet (answers
+# 70 04 74 once, then drops the rest), so only one request may be on the wire
+# at a time: the next packet goes out only after the previous one is answered.
+g.SerialPendingClear()
+g.ClearTx()
+g.Xport.Poll()                    # PowerState is True -> 4 queries
+check(len(g.SerialPending) == 4, "RS-232: a full poll queues all four queries")
+check(len(g.TxLog) == 1 and g.TxHexAt(1) == "83 00 00 FF FF 81",
+      f"RS-232: only the power query is written before any answer ({len(g.TxLog)} written)")
+feed(0x70, 0x00, 0x02, 0x01, 0x73)            # power? -> on
+check(len(g.TxLog) == 2 and g.TxHexAt(2) == "83 00 02 FF FF 83",
+      f"RS-232: input query is written after the power answer = {g.TxHexAt(2)}")
+feed(0x70, 0x00, 0x03, 0x04, 0x02, 0x79)      # input? -> HDMI 2
+check(g.Controls["InputHDMI2"].Boolean is True, "RS-232: sequenced input answer applied")
+check(len(g.TxLog) == 3 and g.TxHexAt(3) == "83 00 05 FF FF 86",
+      f"RS-232: volume query is written after the input answer = {g.TxHexAt(3)}")
+feed(0x70, 0x00, 0x02, 0x14, 0x86)            # volume? -> 20
+check(g.Controls["Volume"].Value == 20, "RS-232: sequenced volume answer applied")
+check(len(g.TxLog) == 4 and g.TxHexAt(4) == "83 00 06 FF FF 87",
+      f"RS-232: mute query is written after the volume answer = {g.TxHexAt(4)}")
+feed(0x70, 0x00, 0x02, 0x01, 0x73)            # mute? -> on
+check(g.Controls["AudioMute"].Boolean is True, "RS-232: sequenced mute answer applied")
+check(len(g.SerialPending) == 0 and len(g.TxLog) == 4,
+      "RS-232: queue drains with nothing extra written")
+
+# A rejected request still releases the next one.
+g.ClearTx()
+g.Press("PowerOn", None)
+g.Press("PowerOff", None)
+check(len(g.TxLog) == 1, "RS-232: second control waits behind the first")
+feed(0x70, 0x04, 0x74)
+check(len(g.TxLog) == 2 and g.TxHexAt(2) == "8C 00 00 02 00 8E",
+      "RS-232: an error answer still releases the next queued packet")
+feed(0x70, 0x00, 0x70)
+
+# After a timeout purge, the next request goes straight out.
+g.ClearTx()
+g.Press("PowerOn", None)
+g.Press("PowerOff", None)
+g.SerialPendingTimer.EventHandler()
+g.ClearTx()
+g.Press("PowerOn", None)
+check(len(g.TxLog) == 1 and g.LastHex() == "8C 00 00 02 01 8F",
+      "RS-232: after a timeout purge the next request is written immediately")
+g.SerialPendingClear()
 
 
 print("\n=== Runtime: Simple IP ===")
